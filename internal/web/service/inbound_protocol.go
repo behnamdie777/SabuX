@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/version"
+	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"gorm.io/gorm"
 )
@@ -18,6 +20,9 @@ func inboundShadowsocksMethod(protocol, settings string) string {
 	if protocol != string(model.Shadowsocks) || settings == "" {
 		return ""
 	}
+	if method, _, ok := scanTopLevelStringFields(settings, "method", ""); ok {
+		return method
+	}
 	var s struct {
 		Method string `json:"method"`
 	}
@@ -28,8 +33,12 @@ func inboundShadowsocksMethod(protocol, settings string) string {
 }
 
 // inboundCanEnableTlsFlow mirrors the frontend's canEnableTlsFlow: xray-core runs Vision over
-// TLS/REALITY on raw TCP, or inside VLESS encryption (encryption.CommonConn) on any transport.
+// TLS/REALITY on raw TCP, or inside VLESS encryption on any transport but XDRIVE (#7182).
 func inboundCanEnableTlsFlow(protocol, streamSettings, settings string) bool {
+	return inboundCanEnableTlsFlowIdx(protocol, streamSettings, settings, nil)
+}
+
+func inboundCanEnableTlsFlowIdx(protocol, streamSettings, settings string, idx *fastSettingsIndex) bool {
 	if protocol != string(model.VLESS) {
 		return false
 	}
@@ -37,9 +46,15 @@ func inboundCanEnableTlsFlow(protocol, streamSettings, settings string) bool {
 		Network  string `json:"network"`
 		Security string `json:"security"`
 	}
-	if json.Unmarshal([]byte(streamSettings), &stream) == nil && stream.Network == "tcp" &&
-		(stream.Security == "tls" || stream.Security == "reality") {
+	_ = json.Unmarshal([]byte(streamSettings), &stream)
+	if stream.Network == "xdrive" {
+		return false
+	}
+	if stream.Network == "tcp" && (stream.Security == "tls" || stream.Security == "reality") {
 		return true
+	}
+	if idx != nil {
+		return idx.hasVlessEnc
 	}
 	return vlessEncryptionEnabled(settings)
 }
@@ -108,6 +123,9 @@ func vlessEncryptionEnabled(settings string) bool {
 	if settings == "" {
 		return false
 	}
+	if enc, dec, ok := scanTopLevelStringFields(settings, "encryption", "decryption"); ok {
+		return vlessEncValueSet(enc) || vlessEncValueSet(dec)
+	}
 	var s struct {
 		Encryption string `json:"encryption"`
 		Decryption string `json:"decryption"`
@@ -136,6 +154,9 @@ func inboundCanHostFallbacks(ib *model.Inbound) bool {
 	if ib.Protocol != model.VLESS && ib.Protocol != model.Trojan {
 		return false
 	}
+	if ib.Protocol == model.VLESS && vlessDecryptionEnabled(ib.Settings) {
+		return false
+	}
 	return streamSupportsFallbacks(ib.StreamSettings)
 }
 
@@ -157,4 +178,59 @@ func streamSupportsFallbacks(streamSettings string) bool {
 		return false
 	}
 	return stream.Security == "tls" || stream.Security == "reality"
+}
+
+// validateTunWfpBlockLeak refuses at save the autoSystemWfpBlockLeak values xray-core 26.10.31
+// (#7288) refuses when the core starts, which stops every inbound with it.
+func validateTunWfpBlockLeak(protocol, settings string) error {
+	if protocol != "tun" {
+		return nil
+	}
+	var tunSettings struct {
+		AutoSystemWfpBlockLeak []string `json:"autoSystemWfpBlockLeak"`
+	}
+	if json.Unmarshal([]byte(settings), &tunSettings) != nil {
+		return nil
+	}
+	if err := xray.ValidateTunWfpBlockLeak(tunSettings.AutoSystemWfpBlockLeak); err != nil {
+		return common.NewError("TUN autoSystemWfpBlockLeak: ", err)
+	}
+	return nil
+}
+
+// validateClientConfigAllowedIPs checks the export-only [Peer] AllowedIPs that
+// WireGuard/AmneziaWG .conf downloads, QRs and vpn:// links carry (#7343, #7072).
+func validateClientConfigAllowedIPs(protocol model.Protocol, settings string) error {
+	if protocol != model.WireGuard && protocol != model.AmneziaWG {
+		return nil
+	}
+	var parsed struct {
+		ClientAllowedIPs string `json:"clientAllowedIPs"`
+		Server           *struct {
+			ClientAllowedIPs string `json:"clientAllowedIPs"`
+		} `json:"server"`
+	}
+	if json.Unmarshal([]byte(settings), &parsed) != nil {
+		return nil
+	}
+	value := parsed.ClientAllowedIPs
+	if protocol == model.AmneziaWG {
+		value = ""
+		if parsed.Server != nil {
+			value = parsed.Server.ClientAllowedIPs
+		}
+	}
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	// TrimSpace below would also strip a trailing newline that then splits the line.
+	if err := amneziawg.ValidateConfigValue("clientAllowedIPs", value); err != nil {
+		return err
+	}
+	for entry := range strings.SplitSeq(value, ",") {
+		if _, ok := parseWireguardAllowedIP(entry); !ok {
+			return common.NewErrorf("clientAllowedIPs: invalid entry %q", strings.TrimSpace(entry))
+		}
+	}
+	return nil
 }

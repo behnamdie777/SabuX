@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/openvpn"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
 	"gorm.io/gorm"
@@ -21,13 +23,8 @@ import (
 
 // OutboundService provides business logic for managing Xray outbound configurations.
 // It handles outbound traffic monitoring and statistics.
-type OutboundService struct{}
-
-func (s *OutboundService) AddTraffic(traffics []*xray.Traffic, clientTraffics []*xray.ClientTraffic) (error, bool) {
-	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
-		return s.addOutboundTraffic(tx, traffics)
-	})
-	return err, false
+type OutboundService struct {
+	OpenVPN *openvpn.Manager
 }
 
 // saturatingAdd caps counters at database.TrafficMax: unlike the SQL paths,
@@ -40,7 +37,8 @@ func saturatingAdd(a, b int64) int64 {
 	return a + b
 }
 
-func (s *OutboundService) addOutboundTraffic(tx *gorm.DB, traffics []*xray.Traffic) error {
+// AddTrafficTx writes outbound deltas in the caller's accounting transaction.
+func (s *OutboundService) AddTrafficTx(tx *gorm.DB, traffics []*xray.Traffic) error {
 	if len(traffics) == 0 {
 		return nil
 	}
@@ -271,7 +269,12 @@ func extractOutboundEndpoints(ob map[string]any) []string {
 		host, _ := addr.(string)
 		p := numAsInt(port)
 		if host != "" && p > 0 {
-			out = append(out, fmt.Sprintf("%s:%d", host, p))
+			if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+				if ip, err := netip.ParseAddr(host[1 : len(host)-1]); err == nil && ip.Is6() {
+					host = host[1 : len(host)-1]
+				}
+			}
+			out = append(out, net.JoinHostPort(host, strconv.Itoa(p)))
 		}
 	}
 	switch protocol {
