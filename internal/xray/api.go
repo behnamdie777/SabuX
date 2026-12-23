@@ -415,6 +415,9 @@ func buildAddInboundRequest(inbound []byte) (*command.AddInboundRequest, error) 
 	if err := restoreInboundTLSPaths(config, tlsPaths); err != nil {
 		return nil, err
 	}
+	if config, err = inboundWithStream(config, useCommonProtocolNames); err != nil {
+		return nil, err
+	}
 	request := &command.AddInboundRequest{Inbound: config}
 	if size := proto.Size(request); size > maxAPIRequestBytes {
 		return nil, fmt.Errorf("%w: inbound %q takes %d bytes of the %d the core reads", ErrAPIRequestTooLarge, conf.Tag, size, maxAPIRequestBytes)
@@ -436,6 +439,14 @@ func PrepareAddInbound(inbound []byte) (func(*XrayAPI) error, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), handlerRPCTimeout)
 		defer cancel()
 		_, err := (*x.HandlerServiceClient).AddInbound(ctx, request)
+		if !isUnknownTransportMessage(err) {
+			return err
+		}
+		older, editErr := inboundWithStream(request.Inbound, useTCPConfigMessage)
+		if editErr != nil {
+			return err
+		}
+		_, err = (*x.HandlerServiceClient).AddInbound(ctx, &command.AddInboundRequest{Inbound: older})
 		return err
 	}, nil
 }
@@ -496,6 +507,11 @@ func ValidateOutboundConfig(outbound []byte) (err error) {
 	if err := checkUntrustedBuildInput(detour.StreamSetting, outbound); err != nil {
 		return err
 	}
+	if strings.EqualFold(detour.Protocol, "vless") && detour.Settings != nil {
+		if err := ValidateVLESSOutboundTestseed(*detour.Settings); err != nil {
+			return err
+		}
+	}
 	localizeNoiseScripts(detour.StreamSetting)
 	built, err := detour.Build()
 	if err != nil {
@@ -507,10 +523,31 @@ func ValidateOutboundConfig(outbound []byte) (err error) {
 	return validateHandlerSettings(built.ProxySettings)
 }
 
+// ValidateXMCMask builds an "xmc" finalmask's settings through the vendored loader, which owns the
+// profile, password, padding, channel and Yggdrasil rules (#6487, #7402, #7416, #7456).
+func ValidateXMCMask(settings []byte) error {
+	mask := new(conf.XMC)
+	if err := json.Unmarshal(settings, mask); err != nil {
+		return err
+	}
+	_, err := mask.Build()
+	return err
+}
+
 // ValidateTunWfpBlockLeak runs the core's own check of a TUN inbound's autoSystemWfpBlockLeak,
 // which xray-core 26.10.31 (#7288) widened to "windnsclient" and "tcp/<port>" / "udp/<port>".
 func ValidateTunWfpBlockLeak(values []string) error {
 	_, err := tun.ExpandWfpBlockLeak(values)
+	return err
+}
+
+// ValidateTunGUID runs the core's own check of the GUID a TUN inbound gives its Wintun adapter,
+// which xray-core 26.12.22 (#7460) applies on every platform, not only on Windows.
+func ValidateTunGUID(guid string) error {
+	if guid == "" {
+		return nil
+	}
+	_, err := tun.ParseGUID(guid)
 	return err
 }
 
@@ -571,7 +608,7 @@ func validateHandlerSettings(settings *serial.TypedMessage) error {
 	case *wireguard.DeviceConfig:
 		return validateWireguardClient(config)
 	case *vlessOutbound.Config:
-		return validateVlessEncryption(config)
+		return validateVlessOutbound(config)
 	case *shadowsocks_2022.ClientConfig:
 		return validateShadowsocks2022Key(config)
 	}
@@ -611,9 +648,9 @@ func validateWireguardClient(device *wireguard.DeviceConfig) error {
 	return nil
 }
 
-// validateVlessEncryption mirrors proxy/vless/outbound.New, which parses the padding spec
-// and the X25519 / ML-KEM-768 keys of "encryption" through ClientInstance.Init.
-func validateVlessEncryption(config *vlessOutbound.Config) error {
+// validateVlessOutbound mirrors proxy/vless/outbound.New and XtlsPadding,
+// rejecting unusable encryption keys and zero testseed random bounds (#7693).
+func validateVlessOutbound(config *vlessOutbound.Config) error {
 	if config.Vnext == nil || config.Vnext.User == nil {
 		return nil
 	}
@@ -622,7 +659,13 @@ func validateVlessEncryption(config *vlessOutbound.Config) error {
 		return err
 	}
 	account, ok := user.Account.(*vless.MemoryAccount)
-	if !ok || account.Encryption == "" || account.Encryption == "none" {
+	if !ok {
+		return nil
+	}
+	if err := validateVLESSTestseedValues(account.Testseed); err != nil {
+		return err
+	}
+	if account.Encryption == "" || account.Encryption == "none" {
 		return nil
 	}
 	var keys [][]byte
@@ -686,6 +729,9 @@ func PrepareAddOutbound(outbound []byte) (func(*XrayAPI) error, error) {
 		logger.Debug("Failed to build outbound detour:", err)
 		return nil, err
 	}
+	if config, err = outboundWithStream(config, useCommonProtocolNames); err != nil {
+		return nil, err
+	}
 	request := &command.AddOutboundRequest{Outbound: config}
 	return func(x *XrayAPI) error {
 		if x.HandlerServiceClient == nil {
@@ -694,6 +740,14 @@ func PrepareAddOutbound(outbound []byte) (func(*XrayAPI) error, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, err := (*x.HandlerServiceClient).AddOutbound(ctx, request)
+		if !isUnknownTransportMessage(err) {
+			return err
+		}
+		older, editErr := outboundWithStream(request.Outbound, useTCPConfigMessage)
+		if editErr != nil {
+			return err
+		}
+		_, err = (*x.HandlerServiceClient).AddOutbound(ctx, &command.AddOutboundRequest{Outbound: older})
 		return err
 	}, nil
 }
@@ -1176,7 +1230,7 @@ func buildUserAccount(protocolName string, user map[string]any) (*serial.TypedMe
 		if tag := reverseTag(user["reverse"]); tag != "" {
 			vlessAccount.Reverse = &vless.Reverse{Tag: tag}
 		}
-		if testseed := parseVLESSTestseed(user["testseed"]); testseed != nil {
+		if testseed := parseVLESSTestseed(lookupVLESSTestseedValue(user)); testseed != nil {
 			vlessAccount.Testseed = testseed
 		}
 		if testpreVal, ok := user["testpre"]; ok {
@@ -1286,8 +1340,8 @@ func masqueUserPassword(user map[string]any) (string, error) {
 	return getRequiredUserString(user, "password")
 }
 
-// parseVLESSTestseed validates a VLESS testseed and rejects zero random bounds
-// at indices 1 or 3, which panic Xray-core's XtlsPadding via crypto/rand.Int.
+// parseVLESSTestseed validates a VLESS testseed for live/hot-diff updates,
+// returning nil when malformed or unsafe for Xray-core's XtlsPadding.
 func parseVLESSTestseed(v any) []uint32 {
 	var seed []uint32
 	switch arr := v.(type) {
@@ -1311,7 +1365,7 @@ func parseVLESSTestseed(v any) []uint32 {
 	default:
 		return nil
 	}
-	if seed[1] == 0 || seed[3] == 0 {
+	if validateVLESSTestseedValues(seed) != nil {
 		return nil
 	}
 	return seed
@@ -1385,6 +1439,7 @@ func (x *XrayAPI) addUserWithReplace(Protocol string, inboundTag string, user ma
 		return common.NewError("xray HandlerServiceClient is not initialized")
 	}
 	client := *x.HandlerServiceClient
+	level, _ := asUint32(user["level"])
 
 	if replace && account.Type == legacyShadowsocksAccountType {
 		_ = x.RemoveUser(inboundTag, userEmail)
@@ -1396,12 +1451,39 @@ func (x *XrayAPI) addUserWithReplace(Protocol string, inboundTag string, user ma
 		Tag: inboundTag,
 		Operation: serial.ToTypedMessage(&command.AddUserOperation{
 			User: &protocol.User{
+				Level:   level,
 				Email:   userEmail,
 				Account: account,
 			},
 		}),
 	})
 	return err
+}
+
+// TrojanUsers returns the passwords a running Trojan inbound admits, by email.
+func (x *XrayAPI) TrojanUsers(inboundTag string) (map[string]string, error) {
+	if x.HandlerServiceClient == nil {
+		return nil, common.NewError("xray HandlerServiceClient is not initialized")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handlerRPCTimeout)
+	defer cancel()
+	response, err := (*x.HandlerServiceClient).GetInboundUsers(ctx, &command.GetInboundUserRequest{Tag: inboundTag})
+	if err != nil {
+		return nil, fmt.Errorf("list trojan users: %w", err)
+	}
+	users := make(map[string]string, len(response.GetUsers()))
+	for _, user := range response.GetUsers() {
+		instance, err := user.GetAccount().GetInstance()
+		if err != nil {
+			return nil, fmt.Errorf("read trojan user: %w", err)
+		}
+		account, ok := instance.(*trojan.Account)
+		if !ok {
+			return nil, fmt.Errorf("inbound %q serves %T users, not trojan", inboundTag, instance)
+		}
+		users[user.GetEmail()] = account.GetPassword()
+	}
+	return users, nil
 }
 
 // AddUsers applies a batch of user additions concurrently over HTTP/2 gRPC.
@@ -1697,10 +1779,12 @@ func (x *XrayAPI) getTraffic(ctx context.Context, requireComplete bool, confirm 
 				lastValue = 0
 			}
 			value := stat.Value - lastValue
-			if matches := trafficRegex.FindStringSubmatch(stat.Name); len(matches) == 4 {
+			if family == "user>>>" {
+				if matches := clientTrafficRegex.FindStringSubmatch(stat.Name); len(matches) == 3 {
+					processClientTraffic(matches, value, emailTrafficMap)
+				}
+			} else if matches := trafficRegex.FindStringSubmatch(stat.Name); len(matches) == 4 {
 				processTraffic(matches, value, tagTrafficMap)
-			} else if matches := clientTrafficRegex.FindStringSubmatch(stat.Name); len(matches) == 3 {
-				processClientTraffic(matches, value, emailTrafficMap)
 			}
 		}
 	}
@@ -1790,14 +1874,17 @@ func processTraffic(matches []string, value int64, trafficMap map[string]*Traffi
 		return
 	}
 
-	traffic, ok := trafficMap[tag]
+	// Key by direction + tag so an inbound and an outbound that share the same
+	// tag never overwrite each other's counters or flags.
+	key := matches[1] + ":" + tag
+	traffic, ok := trafficMap[key]
 	if !ok {
 		traffic = &Traffic{
 			IsInbound:  isInbound,
 			IsOutbound: !isInbound,
 			Tag:        tag,
 		}
-		trafficMap[tag] = traffic
+		trafficMap[key] = traffic
 	}
 
 	if isDown {

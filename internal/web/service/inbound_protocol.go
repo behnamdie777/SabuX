@@ -50,7 +50,7 @@ func inboundCanEnableTlsFlowIdx(protocol, streamSettings, settings string, idx *
 	if stream.Network == "xdrive" {
 		return false
 	}
-	if stream.Network == "tcp" && (stream.Security == "tls" || stream.Security == "reality") {
+	if common.IsTCPTransport(stream.Network) && (stream.Security == "tls" || stream.Security == "reality") {
 		return true
 	}
 	if idx != nil {
@@ -184,13 +184,23 @@ func streamSupportsFallbacks(streamSettings string) bool {
 	return stream.Security == "tls" || stream.Security == "reality"
 }
 
-// validateTunWfpBlockLeak refuses at save the autoSystemWfpBlockLeak values xray-core 26.10.31
-// (#7288) refuses when the core starts, which stops every inbound with it.
-func validateTunWfpBlockLeak(protocol, settings string) error {
+// validateVlessTestseed rejects invalid VLESS Vision testseed values at save
+// before they can reach Xray-core's XtlsPadding (#7693).
+func validateVlessTestseed(protocol, settings string) error {
+	if !strings.EqualFold(protocol, string(model.VLESS)) || settings == "" {
+		return nil
+	}
+	return xray.ValidateVLESSInboundTestseed([]byte(settings))
+}
+
+// validateTunSettings refuses at save the autoSystemWfpBlockLeak (#7288) and guid (#7460) values
+// xray-core refuses when it starts, which stops every inbound with it.
+func validateTunSettings(protocol, settings string) error {
 	if protocol != "tun" {
 		return nil
 	}
 	var tunSettings struct {
+		GUID                   string   `json:"guid"`
 		AutoSystemWfpBlockLeak []string `json:"autoSystemWfpBlockLeak"`
 	}
 	if json.Unmarshal([]byte(settings), &tunSettings) != nil {
@@ -198,6 +208,9 @@ func validateTunWfpBlockLeak(protocol, settings string) error {
 	}
 	if err := xray.ValidateTunWfpBlockLeak(tunSettings.AutoSystemWfpBlockLeak); err != nil {
 		return common.NewError("TUN autoSystemWfpBlockLeak: ", err)
+	}
+	if err := xray.ValidateTunGUID(tunSettings.GUID); err != nil {
+		return common.NewError("TUN guid: ", err)
 	}
 	return nil
 }

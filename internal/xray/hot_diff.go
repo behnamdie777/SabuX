@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"strings"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
@@ -233,7 +234,7 @@ func diffInbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 			return false
 		}
 		if exists && (inboundUsesSocksAccounts(oldIb) || inboundUsesSocksAccounts(newIb)) {
-			logger.Debug("hot diff: inbound [", oldIb.Tag, "] is a password-auth SOCKS5 inbound (e.g. TUIC or AmneziaWG relay); a gRPC remove+add reports success but was observed in production to silently drop an account, forcing a full restart instead of a hot swap")
+			logger.Debug("hot diff: inbound [", oldIb.Tag, "] is a password-auth SOCKS5 inbound (e.g. the AmneziaWG relay); a gRPC remove+add reports success but was observed in production to silently drop an account, forcing a full restart instead of a hot swap")
 			return false
 		}
 		diff.RemovedInboundTags = append(diff.RemovedInboundTags, oldIb.Tag)
@@ -262,7 +263,7 @@ func diffInbounds(oldCfg, newCfg *Config, diff *HotDiff) bool {
 			return false
 		}
 		if inboundUsesSocksAccounts(newIb) {
-			logger.Debug("hot diff: new inbound [", newIb.Tag, "] is a password-auth SOCKS5 inbound (e.g. TUIC or AmneziaWG relay); forcing a full restart instead of a hot add, same reasoning as the existing-inbound case above")
+			logger.Debug("hot diff: new inbound [", newIb.Tag, "] is a password-auth SOCKS5 inbound (e.g. the AmneziaWG relay); forcing a full restart instead of a hot add, same reasoning as the existing-inbound case above")
 			return false
 		}
 		raw, err := json.Marshal(newIb)
@@ -294,7 +295,8 @@ func InboundClientEmails(inbound *InboundConfig) map[string]struct{} {
 }
 
 func addInboundClientEmails(dst map[string]struct{}, inbound *InboundConfig) {
-	if inbound == nil {
+	// TUIC ends its own clients' sessions, so its relay must not count as serving them.
+	if inbound == nil || inbound.TuicRelay {
 		return
 	}
 	var settings struct {
@@ -416,18 +418,29 @@ func shadowsocksSettingsMethod(rest []byte) string {
 // vlessSettingsTestseed reads the inbound-level testseed that Xray-core's config
 // loader applies to clients whose own testseed has fewer than four values.
 func vlessSettingsTestseed(rest []byte) []uint32 {
-	var settings struct {
-		Testseed []uint32 `json:"testseed"`
-	}
-	if json.Unmarshal(rest, &settings) != nil {
+	members, ok := decodeJSONObject(rest)
+	if !ok {
 		return nil
 	}
-	return parseVLESSTestseed(settings.Testseed)
+	lastIdx := -1
+	for i, m := range members {
+		if strings.EqualFold(m.key, "testseed") {
+			lastIdx = i
+		}
+	}
+	if lastIdx < 0 {
+		return nil
+	}
+	seed, err := parseVLESSTestseedJSON(members[lastIdx].val)
+	if err != nil {
+		return nil
+	}
+	return seed
 }
 
 func userWithInboundDefaults(user map[string]any, cipher string, vlessTestseed []uint32) map[string]any {
 	needsCipher := cipher != ""
-	needsTestseed := len(vlessTestseed) >= 4 && len(parseVLESSTestseed(user["testseed"])) < 4
+	needsTestseed := len(vlessTestseed) >= 4 && len(parseVLESSTestseed(lookupVLESSTestseedValue(user))) < 4
 	if !needsCipher && !needsTestseed {
 		return user
 	}
@@ -436,6 +449,11 @@ func userWithInboundDefaults(user map[string]any, cipher string, vlessTestseed [
 		cloned["cipher"] = cipher
 	}
 	if needsTestseed {
+		for k := range cloned {
+			if strings.EqualFold(k, "testseed") {
+				delete(cloned, k)
+			}
+		}
 		cloned["testseed"] = vlessTestseed
 	}
 	return cloned
@@ -520,8 +538,8 @@ func InboundUsesTproxy(ib *InboundConfig) bool {
 }
 
 // inboundUsesSocksAccounts reports whether an inbound is a password-auth
-// SOCKS5 inbound. TUIC and AmneziaWG generate this shape through
-// injectTuicRelay and injectAmneziawgnetSocks in internal/web/service/xray.go.
+// SOCKS5 inbound. AmneziaWG generates this shape through
+// injectAmneziawgnetSocks in internal/web/service/xray.go.
 // The panel, per-node and MTProto egress bridges use "noauth" without
 // per-account identity, so this check does not affect those bridges.
 //
@@ -815,4 +833,31 @@ func apiTagFromConfig(api json_util.RawMessage) string {
 		return parsed.Tag
 	}
 	return "api"
+}
+
+// InboundTestseed returns the settings.testseed of a VLESS inbound, or nil when
+// the inbound is not VLESS or has no valid testseed.
+func InboundTestseed(protocol, settings string) []uint32 {
+	if !strings.EqualFold(protocol, "vless") || !mayContainTestseedKey([]byte(settings)) {
+		return nil
+	}
+	return vlessSettingsTestseed([]byte(settings))
+}
+
+// WithTestseed gives a VLESS user without its own testseed the inbound one, as
+// Xray-core's config loader does on a restart. The input map is not changed.
+func WithTestseed(user map[string]any, testseed []uint32) map[string]any {
+	return userWithInboundDefaults(user, "", testseed)
+}
+
+// WithInboundTestseed is WithTestseed for callers that hold only the settings;
+// the settings are not read when the user has an unambiguous valid testseed.
+func WithInboundTestseed(protocol, settings string, user map[string]any) map[string]any {
+	if !strings.EqualFold(protocol, "vless") {
+		return user
+	}
+	if len(parseVLESSTestseed(lookupVLESSTestseedValue(user))) >= 4 {
+		return user
+	}
+	return WithTestseed(user, InboundTestseed(protocol, settings))
 }
