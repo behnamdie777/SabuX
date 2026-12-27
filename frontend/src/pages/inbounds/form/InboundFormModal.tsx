@@ -17,7 +17,7 @@ import {
   Tabs,
   message,
 } from 'antd';
-import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
+import { FormProvider, useForm, useWatch } from 'react-hook-form';
 
 import {
   deriveWireguardPublicKey,
@@ -198,6 +198,7 @@ interface InboundFormModalProps {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  isCurrentView?: () => boolean;
   mode: 'add' | 'edit';
   dbInbound: DBInbound | null;
   dbInbounds: DBInbound[];
@@ -256,6 +257,7 @@ export default function InboundFormModal({
   open,
   onClose,
   onSaved,
+  isCurrentView,
   mode,
   dbInbound,
   dbInbounds,
@@ -335,18 +337,20 @@ export default function InboundFormModal({
   const wTag = (useWatch({ control, name: 'tag' }) ?? '') as string;
   const wSsNetwork = useWatch({ control, name: 'settings.network' });
   const wTunnelNetwork = useWatch({ control, name: 'settings.allowedNetwork' });
+  const wAlpn = useWatch({ control, name: 'streamSettings.tlsSettings.alpn' });
+  const alpnKey = Array.isArray(wAlpn) ? wAlpn.join(',') : '';
   const wTotal = (useWatch({ control, name: 'total' }) as number | undefined) ?? 0;
   const wExpiry = (useWatch({ control, name: 'expiryTime' }) as number | undefined) ?? 0;
   const trafficReset = useWatch({ control, name: 'trafficReset' }) ?? 'never';
   const autoTagRef = useRef(true);
-  const lastWrittenTagRef = useRef('');
+  const lastWrittenTagRef = useRef<string | null>('');
   const realityWatchDraft = useRef<RealityWatchEntry | null>(null);
   const editedInboundId = useRef<number | null>(null);
   const currentTagInput = (): InboundTagInput => ({
     port: typeof wPort === 'number' ? wPort : 0,
     nodeId: typeof wNodeId === 'number' ? wNodeId : null,
     protocol,
-    streamSettings: { network },
+    streamSettings: { network, tlsSettings: { alpn: wAlpn } },
     settings: { network: wSsNetwork, allowedNetwork: wTunnelNetwork, udp: mixedUdpOn },
   });
   const hasVlessDecryption =
@@ -512,8 +516,12 @@ export default function InboundFormModal({
 
   useEffect(() => {
     if (!open) return;
-    if (wTag === lastWrittenTagRef.current) return;
-    autoTagRef.current = isAutoInboundTag(wTag, currentTagInput());
+    // Read live: on open this runs before wTag has rendered the reset value (#7872).
+    const currentTag = (getV('tag') as string | undefined) ?? '';
+    if (currentTag === lastWrittenTagRef.current) return;
+    // The operator edited the tag, so a later return to the recorded value is an edit too.
+    lastWrittenTagRef.current = null;
+    autoTagRef.current = isAutoInboundTag(currentTag, currentTagInput());
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [open, wTag]);
 
@@ -525,7 +533,7 @@ export default function InboundFormModal({
       setV('tag', next);
     }
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [open, wPort, wNodeId, protocol, network, mixedUdpOn, wSsNetwork, wTunnelNetwork]);
+  }, [open, wPort, wNodeId, protocol, network, mixedUdpOn, wSsNetwork, wTunnelNetwork, alpnKey]);
 
   /*
    * Keep the strategy value inside the visible option set: when `node` isn't
@@ -610,6 +618,7 @@ export default function InboundFormModal({
   }, [mode, methods]);
 
   const saveValues = async () => {
+    if (isCurrentView?.() === false) return;
     // settings.fallbacks has no bound field; shouldUnregister=false keeps it from
     // the reset object. An edit sends no clients: the server keeps the stored ones.
     const values = methods.getValues() as InboundFormValues;
@@ -661,6 +670,7 @@ export default function InboundFormModal({
         existingId && clearFallbacks
           ? await HttpUtil.post(url, payload, { params: { clearFallbacks: true } })
           : await HttpUtil.post(url, payload);
+      if (isCurrentView?.() === false) return;
       if (msg?.success) {
         const obj = msg.obj as { id?: number; Id?: number } | null;
         const masterId = existingId ?? obj?.id ?? obj?.Id ?? 0;
@@ -673,6 +683,7 @@ export default function InboundFormModal({
         }
         const watch = realityWatchDraft.current;
         if (
+          isCurrentView?.() !== false &&
           mode === 'add' &&
           masterId &&
           parsed.data.streamSettings?.security === 'reality' &&
@@ -1107,21 +1118,15 @@ export default function InboundFormModal({
       {/* Transport masks don't apply to tunnel (a transparent forwarder), so
           its stream tab is just sockopt + TProxy. No proxy client applies one either. */}
       {protocol !== Protocols.TUNNEL && !proxyInbound && (
-        <Controller
-          control={control}
-          name="streamSettings.finalmask"
-          render={({ field }) => (
-            <FinalMaskField
-              key={`${protocol}:${network}`}
-              value={field.value}
-              onChange={field.onChange}
-              network={network}
-              protocol={protocol}
-              side="server"
-              onKcpMtu={(mtu) => setV('streamSettings.kcpSettings.mtu', mtu)}
-            />
-          )}
-        />
+        <FormField name={['streamSettings', 'finalmask']} noStyle>
+          <FinalMaskField
+            key={`${protocol}:${network}`}
+            network={network}
+            protocol={protocol}
+            side="server"
+            onKcpMtu={(mtu) => setV('streamSettings.kcpSettings.mtu', mtu)}
+          />
+        </FormField>
       )}
     </>
   );
