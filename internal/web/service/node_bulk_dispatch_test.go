@@ -78,7 +78,6 @@ func (f *fakeNodeRuntime) ResetClientTraffic(context.Context, *model.Inbound, st
 	return nil
 }
 func (f *fakeNodeRuntime) ResetInboundTraffic(context.Context, *model.Inbound) error { return nil }
-func (f *fakeNodeRuntime) ResetAllTraffics(context.Context) error                    { return nil }
 
 // startSerializedWriter runs the single traffic-writer goroutine for the test, so
 // concurrent service writes take the serialized path production uses.
@@ -131,7 +130,7 @@ func nodeInbound(t *testing.T, nodeID, port int, clients []model.Client) *model.
 		clients = []model.Client{}
 	}
 	ib := &model.Inbound{
-		UserId: 1, NodeID: &nodeID, Tag: fmt.Sprintf("in-%d", port), Enable: true,
+		UserId: 1, OriginNodeGuid: model.SyntheticNodeGuid(nodeID), NodeID: &nodeID, Tag: fmt.Sprintf("in-%d", port), Enable: true,
 		Port: port, Protocol: model.VLESS, Settings: clientsSettings(t, clients),
 	}
 	if err := database.GetDB().Create(ib).Error; err != nil {
@@ -492,11 +491,8 @@ func TestNodeBulk_LargeDeleteFoldsToDirty(t *testing.T) {
 func TestDelInbound_NodeSelectedModeDeletesRemoteImmediately(t *testing.T) {
 	setupBulkDB(t)
 	nodeID, fake := setupNodeRuntime(t)
-	if err := database.GetDB().Model(&model.Node{}).Where("id = ?", nodeID).
-		Updates(map[string]any{
-			"inbound_sync_mode": "selected",
-			"inbound_tags":      []string{"other-tag"},
-		}).Error; err != nil {
+	if err := database.GetDB().Model(&model.Node{}).Where("id = ?", nodeID).Select("InboundSyncMode", "InboundTags").
+		Updates(&model.Node{InboundSyncMode: "selected", InboundTags: []string{"other-tag"}}).Error; err != nil {
 		t.Fatalf("set selected mode: %v", err)
 	}
 	ib := nodeInbound(t, nodeID, 30004, makeNodeClients(1))
